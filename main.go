@@ -71,9 +71,8 @@ func main() {
 
 	fmt.Printf("@%s Started !\n", b.User.Username)
 
-	if plugins.AutoDelete > 0 {
-		go autodelete.RunAutodel(b)
-	}
+	// Always run the auto-delete daemon in the background to support dynamic settings
+	go autodelete.RunAutodel(b)
 
 	// Idle, to keep updates coming in, and avoid bot stopping.
 	updater.Idle()

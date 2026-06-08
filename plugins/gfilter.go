@@ -56,12 +56,16 @@ func GFilter(bot *gotgbot.Bot, ctx *ext.Context) error {
 		results = DB.SearchMfilterClassic(globalNumber, message)
 	}
 
+	var filteredResults []*database.Filter
 	for _, f := range results {
 		if utils.Contains(stopped, f.Text) {
 			continue
 		}
+		filteredResults = append(filteredResults, f)
+	}
 
-		sendFilter(f, bot, update, chatID, messageID)
+	if len(filteredResults) > 0 {
+		sendSearchResults(filteredResults, bot, update, chatID, messageID)
 	}
 
 	return nil

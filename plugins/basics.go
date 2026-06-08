@@ -5,6 +5,7 @@ package plugins
 import (
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/Jisin0/Go-Filter-Bot/utils/config"
 	"github.com/PaulSonOfLars/gotgbot/v2"
@@ -13,10 +14,17 @@ import (
 
 var cbEditPattern *regexp.Regexp = regexp.MustCompile(`edit\((.+)\)`)
 
-var AutoDelete = config.AutoDelete * 60 // time in seconds after which a message should be automantically deleted.
+// AutoDelete var removed — now read dynamically from DB
 
 func Start(bot *gotgbot.Bot, update *ext.Context) error {
 	go DB.AddUser(update.EffectiveMessage.From.Id)
+
+	args := strings.Split(update.Message.Text, " ")
+	if len(args) > 1 && strings.HasPrefix(args[1], "file_") {
+		fileID := strings.TrimPrefix(args[1], "file_")
+		SendFileByID(fileID, bot, update.Message)
+		return nil
+	}
 
 	_, err := bot.SendMessage(
 		update.Message.Chat.Id,
@@ -99,7 +107,18 @@ func CbStats(bot *gotgbot.Bot, update *ext.Context) error {
 }
 
 func FilterHandler(b *gotgbot.Bot, ctx *ext.Context) error {
-	// What R U Lookking At Its Just a Pro Function ;)
+	// Silently ignore banned users
+	if user := ctx.EffectiveUser; user != nil && user.Id != 0 {
+		if DB.IsBanned(user.Id) {
+			return nil
+		}
+	}
+
+	// Enforce force-sub: if user hasn't joined required channels, stop here
+	if !CheckForceSub(b, ctx) {
+		return nil
+	}
+
 	go MFilter(b, ctx)
 	go GFilter(b, ctx)
 

@@ -8,6 +8,8 @@ import (
 	"log"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Jisin0/Go-Filter-Bot/utils/config"
 	"go.mongodb.org/mongo-driver/bson"
@@ -20,6 +22,75 @@ var connectionCache map[int64]int64 = make(map[int64]int64) // cache users' conn
 var defaultChatSettings ChatSettings = ChatSettings{
 	Stopped: []string{},
 }
+
+// ── In-memory filter result cache ─────────────────────────────────────────────
+
+type filterCacheEntry struct {
+	results []*Filter
+	expiry  time.Time
+}
+
+var (
+	filterCache    sync.Map
+	FilterCacheTTL = 10 * time.Minute
+)
+
+func FilterCacheKey(chatID int64, fields []string) string {
+	return fmt.Sprintf("%d:%s", chatID, strings.Join(fields, ","))
+}
+
+func GetCachedFilterResults(key string) ([]*Filter, bool) {
+	v, ok := filterCache.Load(key)
+	if !ok {
+		return nil, false
+	}
+	e := v.(*filterCacheEntry)
+	if time.Now().After(e.expiry) {
+		filterCache.Delete(key)
+		return nil, false
+	}
+	return e.results, true
+}
+
+func SetCachedFilterResults(key string, results []*Filter) {
+	filterCache.Store(key, &filterCacheEntry{
+		results: results,
+		expiry:  time.Now().Add(FilterCacheTTL),
+	})
+}
+
+// Start cache cleanup daemon
+func init() {
+	go func() {
+		for {
+			time.Sleep(15 * time.Minute)
+			now := time.Now()
+			filterCache.Range(func(key, value any) bool {
+				if now.After(value.(*filterCacheEntry).expiry) {
+					filterCache.Delete(key)
+				}
+				return true
+			})
+		}
+	}()
+}
+
+// InvalidateFilterCache removes all cached entries for a given chatID.
+func InvalidateFilterCache(chatID int64) {
+	prefix := fmt.Sprintf("%d:", chatID)
+	filterCache.Range(func(k, _ any) bool {
+		if strings.HasPrefix(k.(string), prefix) {
+			filterCache.Delete(k)
+		}
+		return true
+	})
+}
+
+// ── Ban cache ──────────────────────────────────────────────────────────────────
+
+var banCache sync.Map // map[int64]bool
+
+// ── Data types ─────────────────────────────────────────────────────────────────
 
 type ChatSettings struct {
 	// Stopped Global Filters
@@ -56,6 +127,32 @@ type User struct {
 	ConnectedChat int64 `bson:"connected,omitempty"`
 }
 
+// BannedUser is stored in the Banned collection.
+type BannedUser struct {
+	ID     int64  `bson:"_id"`
+	Reason string `bson:"reason,omitempty"`
+}
+
+// BotSettings stores ALL bot-wide settings in the database.
+// These can be changed at runtime via /settings command.
+type BotSettings struct {
+	ID             string  `bson:"_id"`
+	ForceSubChats  []int64 `bson:"force_sub_chats"`
+	MultiFilter    bool    `bson:"multi_filter"`
+	SearchAsButton bool    `bson:"search_as_button"`
+	AutoDelete     int64   `bson:"auto_delete"`
+	ShortenerURL   string  `bson:"shortener_url"`
+	ShortenerAPI   string  `bson:"shortener_api"`
+}
+
+const globalSettingsID = "global"
+
+// In-memory cache of bot settings.
+var (
+	cachedBotSettings *BotSettings
+	botSettingsMu     sync.RWMutex
+)
+
 func NewDatabase() *Database {
 	if config.MongodbURI == "" {
 		log.Fatal("You must set your 'MONGODB_URI' environmental variable :(")
@@ -68,12 +165,89 @@ func NewDatabase() *Database {
 
 	db := client.Database("Adv_Auto_Filter")
 
-	return &Database{
-		Client: client,
-		DB:     db,
-		Ucol:   db.Collection("Users"),
-		Col:    db.Collection("Main"),
-		Mcol:   db.Collection("Manual_Filters"),
+	d := &Database{
+		Client:  client,
+		DB:      db,
+		Ucol:    db.Collection("Users"),
+		Col:     db.Collection("Main"),
+		Mcol:    db.Collection("Manual_Filters"),
+		BanCol:  db.Collection("Banned"),
+		GlobCol: db.Collection("GlobalSettings"),
+	}
+
+	// Seed defaults from env on first run
+	d.SeedBotSettings()
+
+	return d
+}
+
+// SeedBotSettings ensures there is a settings doc in the DB.
+// On first run it seeds from env vars; after that it loads from DB.
+func (db *Database) SeedBotSettings() {
+	res := db.GlobCol.FindOne(context.TODO(), bson.D{{Key: "_id", Value: globalSettingsID}})
+	if res.Err() == mongo.ErrNoDocuments {
+		// First run – seed from env
+		s := BotSettings{
+			ID:             globalSettingsID,
+			ForceSubChats:  config.ForceSubChannels,
+			MultiFilter:    config.MultiFilter,
+			SearchAsButton: config.SearchAsButton,
+			AutoDelete:     config.AutoDelete,
+			ShortenerURL:   config.ShortenerURL,
+			ShortenerAPI:   config.ShortenerAPI,
+		}
+		db.GlobCol.InsertOne(context.TODO(), s)
+		botSettingsMu.Lock()
+		cachedBotSettings = &s
+		botSettingsMu.Unlock()
+		fmt.Println("bot settings seeded from env")
+	} else {
+		// Already exists – load into cache
+		var s BotSettings
+		res.Decode(&s)
+		botSettingsMu.Lock()
+		cachedBotSettings = &s
+		botSettingsMu.Unlock()
+		fmt.Println("bot settings loaded from db")
+	}
+}
+
+// GetBotSettings returns the cached bot settings.
+func GetBotSettings() BotSettings {
+	botSettingsMu.RLock()
+	defer botSettingsMu.RUnlock()
+	if cachedBotSettings == nil {
+		return BotSettings{}
+	}
+	return *cachedBotSettings
+}
+
+// SetBotSetting updates a single setting key in the DB and refreshes cache.
+func (db *Database) SetBotSetting(key string, value any) error {
+	t := true
+	_, err := db.GlobCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: globalSettingsID}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: key, Value: value}}}},
+		&options.UpdateOptions{Upsert: &t},
+	)
+	if err != nil {
+		fmt.Printf("db.setbotsetting: %v\n", err)
+		return err
+	}
+	db.RefreshBotSettings()
+	return nil
+}
+
+// RefreshBotSettings reloads settings from DB into cache.
+func (db *Database) RefreshBotSettings() {
+	res := db.GlobCol.FindOne(context.TODO(), bson.D{{Key: "_id", Value: globalSettingsID}})
+	if res.Err() == nil {
+		var s BotSettings
+		res.Decode(&s)
+		botSettingsMu.Lock()
+		cachedBotSettings = &s
+		botSettingsMu.Unlock()
 	}
 }
 
@@ -88,7 +262,13 @@ type Database struct {
 	Col *mongo.Collection
 	// Manual Filters Collection
 	Mcol *mongo.Collection
+	// Banned Users Collection
+	BanCol *mongo.Collection
+	// Global Settings Collection
+	GlobCol *mongo.Collection
 }
+
+// ── User functions ─────────────────────────────────────────────────────────────
 
 func (db *Database) AddUser(userid int64) error {
 	var (
@@ -109,7 +289,8 @@ func (db *Database) AddUser(userid int64) error {
 var statText string = `
 ╭ ▸ <b>Users</b> : <code>%v</code> 
 ├ ▸ <b>Filters</b> : <code>%v</code>
-╰ ▸ <b>Groups</b> : <code>%v</code>
+├ ▸ <b>Groups</b> : <code>%v</code>
+╰ ▸ <b>Banned</b> : <code>%v</code>
 `
 
 //nolint:errcheck // meh
@@ -117,8 +298,9 @@ func (db *Database) Stats() string {
 	users, _ := db.Ucol.CountDocuments(context.TODO(), bson.M{})
 	chats, _ := db.Col.CountDocuments(context.TODO(), bson.M{})
 	mfilters, _ := db.Mcol.CountDocuments(context.TODO(), bson.M{})
+	banned, _ := db.BanCol.CountDocuments(context.TODO(), bson.M{})
 
-	return fmt.Sprintf(statText, users, mfilters, chats)
+	return fmt.Sprintf(statText, users, mfilters, chats, banned)
 }
 
 func (db *Database) GetConnection(userID int64) (int64, bool) {
@@ -161,13 +343,6 @@ func (db *Database) ConnectUser(userID, chatID int64) {
 	delete(connectionCache, userID)
 }
 
-func (db *Database) SaveMfilter(data *Filter) {
-	_, err := db.Mcol.InsertOne(context.TODO(), data)
-	if err != nil {
-		fmt.Printf("db.savemfilter: %v\n", err)
-	}
-}
-
 func (db *Database) DeleteConnection(userID int64) {
 	_, err := db.Ucol.UpdateOne(context.TODO(), bson.D{{Key: "_id", Value: userID}}, bson.D{{Key: "$unset", Value: "connected"}})
 	if err != nil {
@@ -176,6 +351,106 @@ func (db *Database) DeleteConnection(userID int64) {
 
 	// clear any cache.
 	delete(connectionCache, userID)
+}
+
+// ── Ban functions ──────────────────────────────────────────────────────────────
+
+// BanUser bans a user, preventing the bot from responding to them.
+func (db *Database) BanUser(userID int64, reason string) error {
+	banCache.Store(userID, true)
+	t := true
+	_, err := db.BanCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: userID}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "_id", Value: userID},
+			{Key: "reason", Value: reason},
+		}}},
+		&options.UpdateOptions{Upsert: &t},
+	)
+	if err != nil {
+		fmt.Printf("db.banuser: %v\n", err)
+	}
+	return err
+}
+
+// UnbanUser removes a ban from a user.
+func (db *Database) UnbanUser(userID int64) error {
+	banCache.Delete(userID)
+	_, err := db.BanCol.DeleteOne(context.TODO(), bson.D{{Key: "_id", Value: userID}})
+	if err != nil {
+		fmt.Printf("db.unbanuser: %v\n", err)
+	}
+	return err
+}
+
+// IsBanned checks if a user is banned. Uses in-memory cache first.
+func (db *Database) IsBanned(userID int64) bool {
+	if v, ok := banCache.Load(userID); ok {
+		return v.(bool)
+	}
+	res := db.BanCol.FindOne(context.TODO(), bson.D{{Key: "_id", Value: userID}})
+	banned := res.Err() == nil
+	banCache.Store(userID, banned)
+	return banned
+}
+
+// GetBannedUsers returns all banned users.
+func (db *Database) GetBannedUsers() ([]BannedUser, error) {
+	cur, err := db.BanCol.Find(context.TODO(), bson.D{})
+	if err != nil {
+		return nil, err
+	}
+	var users []BannedUser
+	if err := cur.All(context.TODO(), &users); err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
+// ── Force-sub functions ────────────────────────────────────────────────────────
+
+// GetForceSubChannels reads from the cached bot settings.
+func (db *Database) GetForceSubChannels() []int64 {
+	return GetBotSettings().ForceSubChats
+}
+
+// AddForceSubChannel adds a channel to the force-sub list and refreshes cache.
+func (db *Database) AddForceSubChannel(chanID int64) error {
+	t := true
+	_, err := db.GlobCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: globalSettingsID}},
+		bson.D{{Key: "$addToSet", Value: bson.D{{Key: "force_sub_chats", Value: chanID}}}},
+		&options.UpdateOptions{Upsert: &t},
+	)
+	if err == nil {
+		db.RefreshBotSettings()
+	}
+	return err
+}
+
+// RemoveForceSubChannel removes a channel from the force-sub list and refreshes cache.
+func (db *Database) RemoveForceSubChannel(chanID int64) error {
+	_, err := db.GlobCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: globalSettingsID}},
+		bson.D{{Key: "$pull", Value: bson.D{{Key: "force_sub_chats", Value: chanID}}}},
+	)
+	if err == nil {
+		db.RefreshBotSettings()
+	}
+	return err
+}
+
+// ── Filter functions ───────────────────────────────────────────────────────────
+
+func (db *Database) SaveMfilter(data *Filter) {
+	_, err := db.Mcol.InsertOne(context.TODO(), data)
+	if err != nil {
+		fmt.Printf("db.savemfilter: %v\n", err)
+	}
+	InvalidateFilterCache(data.ChatID)
 }
 
 // Returns all manual filters for a chat.
@@ -318,6 +593,7 @@ func (db *Database) DeleteMfilter(chatID int64, key string) {
 	if err != nil {
 		fmt.Printf("db.deletemfilter: %v\n", err)
 	}
+	InvalidateFilterCache(chatID)
 }
 
 func (db *Database) SetChatSetting(chatID int64, key string, value any) {

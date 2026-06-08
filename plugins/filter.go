@@ -8,12 +8,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Jisin0/Go-Filter-Bot/database"
 	"github.com/Jisin0/Go-Filter-Bot/utils"
 	"github.com/Jisin0/Go-Filter-Bot/utils/autodelete"
-	"github.com/Jisin0/Go-Filter-Bot/utils/config"
 	"github.com/Jisin0/Go-Filter-Bot/utils/customfilters"
+	"github.com/Jisin0/Go-Filter-Bot/utils/shortener"
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 	"go.mongodb.org/mongo-driver/bson"
@@ -21,19 +22,20 @@ import (
 
 // Regex expressions for callbacks and filtering
 var (
-	buttonRegex  *regexp.Regexp = regexp.MustCompile(`\[([^\[]+?)\]\((buttonurl|url|alert):(?:/{0,2})(.+?)\)`)
-	parseRegex   *regexp.Regexp = regexp.MustCompile(`^"([^"]+)"`)
-	cbstopRegex  *regexp.Regexp = regexp.MustCompile(`stopf\((.+)\)`)
-	cbalertRegex *regexp.Regexp = regexp.MustCompile(`alert\((.+)\)`)
+	buttonRegex   *regexp.Regexp = regexp.MustCompile(`\[([^\[]+?)\]\((buttonurl|url|alert):(?:/{0,2})(.+?)\)`)
+	parseRegex    *regexp.Regexp = regexp.MustCompile(`^"([^"]+)"`)
+	cbstopRegex   *regexp.Regexp = regexp.MustCompile(`stopf\((.+)\)`)
+	cbalertRegex  *regexp.Regexp = regexp.MustCompile(`alert\((.+)\)`)
+	cbfileRegex   *regexp.Regexp = regexp.MustCompile(`file\((.+)\)`)
+	usernameRegex *regexp.Regexp = regexp.MustCompile(`(?i)@[a-z0-9_]+(?:\s|-)*`)
 )
 
 var DB *database.Database = database.NewDatabase()
 
 const (
 	lenUniqueID        = 15  // length of unique id string for filters
-	globalNumber int64 = 101 // Number used as chat id for global filters. you could change it to anything you like but you will lose any existing gfilters
+	globalNumber int64 = 101 // Number used as chat id for global filters.
 	maxKeyLength       = 20  // maximum length for a keyword of a filter
-	maxButttons        = 5   // maximum number of buttons to scan for (should increase and test)
 
 	filterSplitCount     = 3 // number of subtrings into which input of /filter command should be split
 	minButtonParseParams = 4 // Parse of a button should yield atleast this many values
@@ -43,9 +45,113 @@ const (
 
 const (
 	cbStopParamCount = 3 // number of parameters required for cbstop
+	maxButttons      = 5 // maximum number of buttons to scan for
 )
 
-// Manual filter function
+// ── Filter result cache ───────────────────────────────────────────────────────
+
+// filterCacheEntry holds cached search results with a TTL expiry.
+type filterCacheEntry struct {
+	results []*database.Filter
+	expiry  time.Time
+}
+
+const filterCacheTTL = 10 * time.Minute
+
+// searchWithCache wraps DB search calls with in-memory caching.
+func searchWithCache(chatID int64, fields []string, message string, multiFilter bool) []*database.Filter {
+	var cacheKey string
+	useNew := len(fields) <= 15
+
+	if useNew {
+		cacheKey = database.FilterCacheKey(chatID, fields)
+	} else {
+		cacheKey = database.FilterCacheKey(chatID, []string{message})
+	}
+
+	if cached, ok := database.GetCachedFilterResults(cacheKey); ok {
+		return cached
+	}
+
+	var results []*database.Filter
+	if useNew {
+		results = DB.SearchMfilterNew(chatID, fields, multiFilter)
+	} else {
+		results = DB.SearchMfilterClassic(chatID, message)
+	}
+
+	database.SetCachedFilterResults(cacheKey, results)
+	return results
+}
+
+// ── Manual filter handler ─────────────────────────────────────────────────────
+
+func sendSearchResults(results []*database.Filter, bot *gotgbot.Bot, update *gotgbot.Message, chatID int64, messageID int64) {
+	if len(results) == 0 {
+		return
+	}
+
+	s := database.GetBotSettings()
+
+	// Just limit to 10 for now
+	if len(results) > 10 {
+		results = results[:10]
+	}
+
+	if s.SearchAsButton {
+		var rows [][]gotgbot.InlineKeyboardButton
+		for _, f := range results {
+			btnText := strings.SplitN(f.Content, "\n", 2)[0]
+			btnText = usernameRegex.ReplaceAllString(btnText, "")
+			btnText = strings.TrimSpace(btnText)
+			if btnText == "" {
+				btnText = f.Text
+			}
+			if len(btnText) > 60 {
+				btnText = btnText[:57] + "..."
+			}
+			rows = append(rows, []gotgbot.InlineKeyboardButton{{
+				Text:         "📁 " + btnText,
+				CallbackData: fmt.Sprintf("file(%s)", f.ID),
+			}})
+		}
+
+		text := fmt.Sprintf("<b>Here are the results found (%d):</b>\n<i>Click the buttons below to get the file.</i>", len(results))
+		m, err := update.Reply(bot, text, &gotgbot.SendMessageOpts{
+			ParseMode:   gotgbot.ParseModeHTML,
+			ReplyMarkup: gotgbot.InlineKeyboardMarkup{InlineKeyboard: rows},
+			ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID},
+		})
+		if err == nil && m != nil && s.AutoDelete > 0 {
+			autodelete.InsertAutodel(autodelete.AutodelData{ChatID: chatID, MessageID: m.MessageId}, s.AutoDelete*60)
+		}
+	} else {
+		botUser := bot.User.Username
+		text := fmt.Sprintf("<b>Here are the results found (%d):</b>\n\n", len(results))
+		for i, f := range results {
+			btnText := strings.SplitN(f.Content, "\n", 2)[0]
+			btnText = usernameRegex.ReplaceAllString(btnText, "")
+			btnText = strings.TrimSpace(btnText)
+			if btnText == "" {
+				btnText = f.Text
+			}
+			link := fmt.Sprintf("https://t.me/%s?start=file_%s", botUser, f.ID)
+			text += fmt.Sprintf("%d. <a href='%s'>%s</a>\n", i+1, link, btnText)
+		}
+		text += "\n<i>Click the link above to get the file in PM.</i>"
+
+		m, err := update.Reply(bot, text, &gotgbot.SendMessageOpts{
+			ParseMode:   gotgbot.ParseModeHTML,
+			ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID},
+			LinkPreviewOptions: &gotgbot.LinkPreviewOptions{IsDisabled: true},
+		})
+		if err == nil && m != nil && s.AutoDelete > 0 {
+			autodelete.InsertAutodel(autodelete.AutodelData{ChatID: chatID, MessageID: m.MessageId}, s.AutoDelete*60)
+		}
+	}
+}
+
+// MFilter handles automatic replies for manual filters.
 func MFilter(bot *gotgbot.Bot, ctx *ext.Context) error {
 	var (
 		chatID    int64
@@ -73,17 +179,12 @@ func MFilter(bot *gotgbot.Bot, ctx *ext.Context) error {
 		return nil
 	}
 
-	var results []*database.Filter
-
 	fields := strings.Fields(message)
-	if len(fields) <= 15 { // uses new method only if input has <=15 substrings
-		results = DB.SearchMfilterNew(chatID, fields, config.MultiFilter)
-	} else {
-		results = DB.SearchMfilterClassic(chatID, message)
-	}
+	s := database.GetBotSettings()
+	results := searchWithCache(chatID, fields, message, s.MultiFilter)
 
-	for _, f := range results {
-		sendFilter(f, bot, update, chatID, messageID)
+	if len(results) > 0 {
+		sendSearchResults(results, bot, update, chatID, messageID)
 	}
 
 	return nil
@@ -253,7 +354,6 @@ func CbStop(bot *gotgbot.Bot, ctx *ext.Context) error {
 			DB.DeleteMfilter(c, key)
 			update.Message.EditText(bot, fmt.Sprintf("Manual Filter For <code>%v</code> Was Deleted Successfully !", key), &gotgbot.EditMessageTextOpts{ParseMode: gotgbot.ParseModeHTML})
 		} else if erase == "n" {
-			// Unused till now, might use it later
 			update.Message.EditText(bot, fmt.Sprintf(`Are You Sure You Want To Permanently Delete The Manual Filter For %v ?\nClick The "Yes I'm Sure" Button To Confirm `, key), &gotgbot.EditMessageTextOpts{ReplyMarkup: gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{{Text: "Ignore", CallbackData: "close"}, {Text: "Yes I'm Sure", CallbackData: fmt.Sprintf("stopf(%v|local|y)", key)}}}}, ParseMode: gotgbot.ParseModeHTML})
 		}
 	} else if ftype == "global" {
@@ -380,6 +480,44 @@ func CbAlert(bot *gotgbot.Bot, ctx *ext.Context) error {
 	return nil
 }
 
+// SendFileByID finds a filter by ID and sends it.
+func SendFileByID(fileID string, bot *gotgbot.Bot, update *gotgbot.Message) {
+	res := DB.Mcol.FindOne(context.TODO(), bson.D{{Key: "_id", Value: fileID}})
+	if res.Err() == nil {
+		var f database.Filter
+		res.Decode(&f)
+		sendFilter(&f, bot, update, update.Chat.Id, update.MessageId)
+	}
+}
+
+// CbSendFile handles inline button clicks to send a specific file.
+//nolint:errcheck
+func CbSendFile(bot *gotgbot.Bot, ctx *ext.Context) error {
+	update := ctx.CallbackQuery
+	if !CheckForceSub(bot, ctx) {
+		return nil
+	}
+	
+	match := cbfileRegex.FindStringSubmatch(update.Data)
+	if len(match) < 2 {
+		update.Answer(bot, &gotgbot.AnswerCallbackQueryOpts{Text: "Invalid file button!", ShowAlert: true})
+		return nil
+	}
+	
+	fileID := match[1]
+	
+	update.Answer(bot, &gotgbot.AnswerCallbackQueryOpts{})
+	
+	msg, ok := update.Message.(*gotgbot.Message)
+	if !ok {
+		return nil
+	}
+	
+	SendFileByID(fileID, bot, msg)
+	
+	return nil
+}
+
 func buttonToMap(btn [][]gotgbot.InlineKeyboardButton) [][]map[string]string {
 	// Convert a button into a map
 	var (
@@ -478,12 +616,22 @@ func parseButtons(text, uniqueID string, totalButtons [][]map[string]string) (me
 }
 
 // sendFilter sends the data from filter f to the chatID.
+// URL buttons are shortened via the configured shortener service (if any).
 func sendFilter(f *database.Filter, bot *gotgbot.Bot, update *gotgbot.Message, chatID, messageID int64) {
-	// Find buttons saved for the filter and convert it from map
+	// Shorten URL buttons if a shortener is configured (read from dynamic settings)
+	markup := f.Markup
+	s := database.GetBotSettings()
+	if s.ShortenerAPI != "" && s.ShortenerURL != "" {
+		markup = shortener.ShortenAll(markup)
+	}
+
+	content := f.Content
+	// Strip usernames from the caption
+	content = usernameRegex.ReplaceAllString(content, "")
+
 	var (
-		buttons = mapToButton(f.Markup)
-		markup  = gotgbot.InlineKeyboardMarkup{InlineKeyboard: buttons}
-		content = f.Content
+		buttons = mapToButton(markup)
+		ikm     = gotgbot.InlineKeyboardMarkup{InlineKeyboard: buttons}
 		err     error
 		m       *gotgbot.Message
 	)
@@ -494,22 +642,22 @@ func sendFilter(f *database.Filter, bot *gotgbot.Bot, update *gotgbot.Message, c
 
 		switch mediaType {
 		case "document":
-			m, err = bot.SendDocument(chatID, fileID, &gotgbot.SendDocumentOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+			m, err = bot.SendDocument(chatID, fileID, &gotgbot.SendDocumentOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 		case "sticker":
-			m, err = bot.SendSticker(chatID, fileID, &gotgbot.SendStickerOpts{ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup})
+			m, err = bot.SendSticker(chatID, fileID, &gotgbot.SendStickerOpts{ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm})
 		case "video":
-			m, err = bot.SendVideo(chatID, fileID, &gotgbot.SendVideoOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+			m, err = bot.SendVideo(chatID, fileID, &gotgbot.SendVideoOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 		case "photo":
-			m, err = bot.SendPhoto(chatID, fileID, &gotgbot.SendPhotoOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+			m, err = bot.SendPhoto(chatID, fileID, &gotgbot.SendPhotoOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 		case "audio":
-			m, err = bot.SendAudio(chatID, fileID, &gotgbot.SendAudioOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+			m, err = bot.SendAudio(chatID, fileID, &gotgbot.SendAudioOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 		case "animation":
-			m, err = bot.SendAnimation(chatID, fileID, &gotgbot.SendAnimationOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+			m, err = bot.SendAnimation(chatID, fileID, &gotgbot.SendAnimationOpts{Caption: content, ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 		default:
 			fmt.Println("Unknown media type " + mediaType)
 		}
 	} else {
-		m, err = update.Reply(bot, content, &gotgbot.SendMessageOpts{ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: markup, ParseMode: gotgbot.ParseModeHTML})
+		m, err = update.Reply(bot, content, &gotgbot.SendMessageOpts{ReplyParameters: &gotgbot.ReplyParameters{MessageId: messageID}, ReplyMarkup: ikm, ParseMode: gotgbot.ParseModeHTML})
 	}
 
 	if err != nil {
@@ -518,8 +666,8 @@ func sendFilter(f *database.Filter, bot *gotgbot.Bot, update *gotgbot.Message, c
 		return
 	}
 
-	if m != nil && AutoDelete > 0 {
-		err := autodelete.InsertAutodel(autodelete.AutodelData{ChatID: chatID, MessageID: m.MessageId}, AutoDelete)
+	if m != nil && s.AutoDelete > 0 {
+		err := autodelete.InsertAutodel(autodelete.AutodelData{ChatID: chatID, MessageID: m.MessageId}, s.AutoDelete*60)
 		if err != nil {
 			fmt.Printf("sendfilter: %v\n", err)
 		}
