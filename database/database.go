@@ -138,6 +138,7 @@ type BannedUser struct {
 type BotSettings struct {
 	ID             string  `bson:"_id"`
 	ForceSubChats  []int64 `bson:"force_sub_chats"`
+	IndexChannels  []int64 `bson:"index_channels"`
 	MultiFilter    bool    `bson:"multi_filter"`
 	SearchAsButton bool    `bson:"search_as_button"`
 	AutoDelete     int64   `bson:"auto_delete"`
@@ -190,6 +191,7 @@ func (db *Database) SeedBotSettings() {
 		s := BotSettings{
 			ID:             globalSettingsID,
 			ForceSubChats:  config.ForceSubChannels,
+			IndexChannels:  config.IndexChannels,
 			MultiFilter:    config.MultiFilter,
 			SearchAsButton: config.SearchAsButton,
 			AutoDelete:     config.AutoDelete,
@@ -424,6 +426,13 @@ func (db *Database) AddForceSubChannel(chanID int64) error {
 		bson.D{{Key: "$addToSet", Value: bson.D{{Key: "force_sub_chats", Value: chanID}}}},
 		&options.UpdateOptions{Upsert: &t},
 	)
+	if err != nil && strings.Contains(err.Error(), "non-array type null") {
+		_, err = db.GlobCol.UpdateOne(
+			context.TODO(),
+			bson.D{{Key: "_id", Value: globalSettingsID}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "force_sub_chats", Value: []int64{chanID}}}}},
+		)
+	}
 	if err == nil {
 		db.RefreshBotSettings()
 	}
@@ -437,6 +446,57 @@ func (db *Database) RemoveForceSubChannel(chanID int64) error {
 		bson.D{{Key: "_id", Value: globalSettingsID}},
 		bson.D{{Key: "$pull", Value: bson.D{{Key: "force_sub_chats", Value: chanID}}}},
 	)
+	if err != nil && strings.Contains(err.Error(), "non-array type null") {
+		_, err = db.GlobCol.UpdateOne(
+			context.TODO(),
+			bson.D{{Key: "_id", Value: globalSettingsID}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "force_sub_chats", Value: []int64{}}}}},
+		)
+	}
+	if err == nil {
+		db.RefreshBotSettings()
+	}
+	return err
+}
+
+// ── Auto-Index functions ───────────────────────────────────────────────────────
+
+// AddIndexChannel adds a channel to the auto-index list.
+func (db *Database) AddIndexChannel(chanID int64) error {
+	t := true
+	_, err := db.GlobCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: globalSettingsID}},
+		bson.D{{Key: "$addToSet", Value: bson.D{{Key: "index_channels", Value: chanID}}}},
+		&options.UpdateOptions{Upsert: &t},
+	)
+	if err != nil && strings.Contains(err.Error(), "non-array type null") {
+		_, err = db.GlobCol.UpdateOne(
+			context.TODO(),
+			bson.D{{Key: "_id", Value: globalSettingsID}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "index_channels", Value: []int64{chanID}}}}},
+		)
+	}
+	if err == nil {
+		db.RefreshBotSettings()
+	}
+	return err
+}
+
+// RemoveIndexChannel removes a channel from the auto-index list.
+func (db *Database) RemoveIndexChannel(chanID int64) error {
+	_, err := db.GlobCol.UpdateOne(
+		context.TODO(),
+		bson.D{{Key: "_id", Value: globalSettingsID}},
+		bson.D{{Key: "$pull", Value: bson.D{{Key: "index_channels", Value: chanID}}}},
+	)
+	if err != nil && strings.Contains(err.Error(), "non-array type null") {
+		_, err = db.GlobCol.UpdateOne(
+			context.TODO(),
+			bson.D{{Key: "_id", Value: globalSettingsID}},
+			bson.D{{Key: "$set", Value: bson.D{{Key: "index_channels", Value: []int64{}}}}},
+		)
+	}
 	if err == nil {
 		db.RefreshBotSettings()
 	}

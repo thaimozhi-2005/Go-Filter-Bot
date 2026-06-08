@@ -5,24 +5,28 @@ package plugins
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Jisin0/Go-Filter-Bot/database"
 	"github.com/Jisin0/Go-Filter-Bot/utils"
-	"github.com/Jisin0/Go-Filter-Bot/utils/config"
 	"github.com/PaulSonOfLars/gotgbot/v2"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 )
 
-// cleanNameRegex strips common file-name noise: extensions, dots, underscores, brackets, quality tags
+// cleanNameRegex strips common file-name noise: extensions, dots, underscores, brackets, quality tags, and links.
 var (
 	extRegex     = regexp.MustCompile(`\.\w{2,4}$`)
-	noiseRegex   = regexp.MustCompile(`(?i)[_\.\[\](){}]|(?:480p|720p|1080p|2160p|4k|HDRip|BluRay|WEB-DL|WEBRip|HEVC|x264|x265|AAC|DD5\.1|HDTV|DVDRip|PreDVD|CAMRip).*`)
+	noiseRegex   = regexp.MustCompile(`(?i)[_\.\[\](){}]|(?:480p|720p|1080p|2160p|4k|HDRip|BluRay|WEB-DL|WEBRip|HEVC|x264|x265|AAC|DD5\.1|HDTV|DVDRip|PreDVD|CAMRip|hq).*`)
+	usernameRx   = regexp.MustCompile(`(?i)@[a-zA-Z0-9_]+`)
+	linkRx       = regexp.MustCompile(`(?i)(?:https?://\S+|t\.me/\S+|www\.\S+|@link)`)
 	multiSpaceRx = regexp.MustCompile(`\s{2,}`)
 )
 
 // cleanFileName turns a raw file name into a clean filter keyword.
 func cleanFileName(name string) string {
+	name = usernameRx.ReplaceAllString(name, "")        // remove @usernames
+	name = linkRx.ReplaceAllString(name, "")            // remove links/t.me
 	name = extRegex.ReplaceAllString(name, "")          // remove extension
 	name = noiseRegex.ReplaceAllString(name, " ")       // remove quality tags
 	name = strings.NewReplacer(".", " ", "_", " ", "-", " ").Replace(name)
@@ -33,7 +37,8 @@ func cleanFileName(name string) string {
 
 // isIndexChannel checks whether a channel ID is in the configured index list.
 func isIndexChannel(chanID int64) bool {
-	for _, id := range config.IndexChannels {
+	s := database.GetBotSettings()
+	for _, id := range s.IndexChannels {
 		if id == chanID {
 			return true
 		}
@@ -211,5 +216,61 @@ func IndexNow(bot *gotgbot.Bot, ctx *ext.Context) error {
 		fmt.Sprintf("✅ Indexed as global filter: <code>%s</code>", keyword),
 		&gotgbot.SendMessageOpts{ParseMode: gotgbot.ParseModeHTML},
 	)
+	return nil
+}
+
+// AddIndexCmd handles the /addindex command to add a channel to auto-index
+//
+//nolint:errcheck
+func AddIndexCmd(bot *gotgbot.Bot, ctx *ext.Context) error {
+	if !utils.IsAdmin(ctx.EffectiveUser.Id) {
+		ctx.EffectiveMessage.Reply(bot, "⛔ Only bot admins can use this command!", &gotgbot.SendMessageOpts{})
+		return nil
+	}
+	args := strings.Split(ctx.Message.Text, " ")
+	if len(args) < 2 {
+		ctx.Message.Reply(bot, "Usage: <code>/addindex &lt;channel_id&gt;</code>", &gotgbot.SendMessageOpts{ParseMode: gotgbot.ParseModeHTML})
+		return nil
+	}
+
+	chanID, err := strconv.ParseInt(args[1], 10, 64)
+	if err != nil {
+		ctx.Message.Reply(bot, "❌ Invalid channel ID.", &gotgbot.SendMessageOpts{})
+		return nil
+	}
+
+	if err := DB.AddIndexChannel(chanID); err != nil {
+		ctx.Message.Reply(bot, fmt.Sprintf("❌ Failed to add: %v", err), &gotgbot.SendMessageOpts{})
+		return nil
+	}
+	ctx.Message.Reply(bot, fmt.Sprintf("✅ Channel <code>%d</code> added to Auto-Index list.", chanID), &gotgbot.SendMessageOpts{ParseMode: gotgbot.ParseModeHTML})
+	return nil
+}
+
+// DelIndexCmd handles the /delindex command to remove a channel from auto-index
+//
+//nolint:errcheck
+func DelIndexCmd(bot *gotgbot.Bot, ctx *ext.Context) error {
+	if !utils.IsAdmin(ctx.EffectiveUser.Id) {
+		ctx.EffectiveMessage.Reply(bot, "⛔ Only bot admins can use this command!", &gotgbot.SendMessageOpts{})
+		return nil
+	}
+	args := strings.Split(ctx.Message.Text, " ")
+	if len(args) < 2 {
+		ctx.Message.Reply(bot, "Usage: <code>/delindex &lt;channel_id&gt;</code>", &gotgbot.SendMessageOpts{ParseMode: gotgbot.ParseModeHTML})
+		return nil
+	}
+
+	chanID, err := strconv.ParseInt(args[1], 10, 64)
+	if err != nil {
+		ctx.Message.Reply(bot, "❌ Invalid channel ID.", &gotgbot.SendMessageOpts{})
+		return nil
+	}
+
+	if err := DB.RemoveIndexChannel(chanID); err != nil {
+		ctx.Message.Reply(bot, fmt.Sprintf("❌ Failed to remove: %v", err), &gotgbot.SendMessageOpts{})
+		return nil
+	}
+	ctx.Message.Reply(bot, fmt.Sprintf("✅ Channel <code>%d</code> removed from Auto-Index list.", chanID), &gotgbot.SendMessageOpts{ParseMode: gotgbot.ParseModeHTML})
 	return nil
 }

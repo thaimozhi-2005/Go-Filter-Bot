@@ -70,6 +70,8 @@ func init() {
 	Dispatcher.AddHandlerToGroup(handlers.NewCommand("delfsub", DelFSub), commandHandlerGroup)
 	Dispatcher.AddHandlerToGroup(handlers.NewCommand("fsub", ListFSub), commandHandlerGroup)
 	Dispatcher.AddHandlerToGroup(handlers.NewCommand("index", IndexNow), commandHandlerGroup)
+	Dispatcher.AddHandlerToGroup(handlers.NewCommand("addindex", AddIndexCmd), commandHandlerGroup)
+	Dispatcher.AddHandlerToGroup(handlers.NewCommand("delindex", DelIndexCmd), commandHandlerGroup)
 	Dispatcher.AddHandlerToGroup(handlers.NewCommand("settings", Settings), commandHandlerGroup)
 
 	// ── Callback handlers (group 4) ────────────────────────────────────────────
