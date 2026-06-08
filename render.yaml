@@ -2,7 +2,7 @@ services :
    - type : web
      name : gofilterbot
      runtime : go
-     repo : https://github.com/Jisin0/Go-Filter-Bot.git
+     repo : https://github.com/thaimozhi-2005/Go-Filter-Bot.git
      buildCommand: go build .
      startCommand: ./Go-Filter-Bot
      envVars :
