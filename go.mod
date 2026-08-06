@@ -1,10 +1,10 @@
 module github.com/Jisin0/Go-Filter-Bot
 
 // +heroku goVersion go1.18
-go 1.18
+go 1.24
 
 require (
-	github.com/PaulSonOfLars/gotgbot/v2 v2.0.0-rc.29
+	github.com/PaulSonOfLars/gotgbot/v2 v2.0.0-rc.36
 	github.com/jmoiron/sqlx v1.4.0
 	github.com/joho/godotenv v1.5.1
 	github.com/mattn/go-sqlite3 v1.14.22
